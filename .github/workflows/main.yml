@@ -7,9 +7,13 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
 
     steps:
       - name: Checkout source
@@ -20,21 +24,94 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git zip unzip \
+            git zip unzip curl \
             build-essential autoconf \
             libtool pkg-config \
             zlib1g-dev libncurses5-dev \
             libtinfo6 cmake libffi-dev \
             libssl-dev
 
+      - name: Install Android SDK
+        shell: bash
+        run: |
+          set -e
+
+          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
+
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+
+          curl -fL \
+            https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip \
+            -o "$RUNNER_TEMP/android-tools.zip"
+
+          mkdir -p "$RUNNER_TEMP/android-tools"
+
+          unzip -q "$RUNNER_TEMP/android-tools.zip" \
+            -d "$RUNNER_TEMP/android-tools"
+
+          mv "$RUNNER_TEMP/android-tools/cmdline-tools" \
+            "$SDK_ROOT/cmdline-tools/latest"
+
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+
+          yes | "$SDKMANAGER" \
+            --sdk_root="$SDK_ROOT" --licenses || true
+
+          "$SDKMANAGER" \
+            --sdk_root="$SDK_ROOT" \
+            --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          mkdir -p "$SDK_ROOT/tools/bin"
+
+          ln -sf "$SDKMANAGER" \
+            "$SDK_ROOT/tools/bin/sdkmanager"
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Configure Buildozer
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path("buildozer.spec")
+          content = path.read_text()
+
+          if "android.skip_update" not in content:
+              marker = "\n[buildozer]"
+              setting = "\nandroid.skip_update = True\n"
+
+              if marker in content:
+                  content = content.replace(
+                      marker, setting + marker, 1
+                  )
+              else:
+                  content += setting
+
+              path.write_text(content)
+
+          print("Buildozer configuration updated.")
+          PY
+
       - name: Install Buildozer
         run: |
-          python -m pip install --upgrade pip
-          pip install "Cython<3.0" buildozer
+          python -m pip install --upgrade pip setuptools wheel
+          pip install "Cython==0.29.36" "buildozer==1.5.0"
 
       - name: Install project requirements
         run: |
