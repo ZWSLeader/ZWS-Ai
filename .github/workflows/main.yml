@@ -1,0 +1,52 @@
+
+name: Build ZWS Ai APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git zip unzip \
+            build-essential autoconf \
+            libtool pkg-config \
+            zlib1g-dev libncurses5-dev \
+            libtinfo6 cmake libffi-dev \
+            libssl-dev
+
+      - name: Install Buildozer
+        run: |
+          python -m pip install --upgrade pip
+          pip install "Cython<3.0" buildozer
+
+      - name: Install project requirements
+        run: |
+          pip install -r requirements.txt
+
+      - name: Build Android APK
+        run: |
+          buildozer -v android debug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZWS-Ai-APK
+          path: bin/*.apk
+          if-no-files-found: error
