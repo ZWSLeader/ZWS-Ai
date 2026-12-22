@@ -10,6 +10,6 @@ orientation = portrait
 fullscreen = 0
 android.permissions = INTERNET
 android.api = 35
-android.minapi = 23
+android.minapi = 24
 android.archs = arm64-v8a
 # Build the APK on Linux or WSL with Buildozer.
