@@ -1,273 +1,361 @@
 import json
+import ssl
 import threading
 from pathlib import Path
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 
+from kivy.animation import Animation
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.text import Label as CoreLabel
 from kivy.core.window import Window
-from kivy.metrics import dp
-from kivy.properties import StringProperty, ListProperty
+from kivy.graphics import Color, Ellipse, Line, RoundedRectangle
+from kivy.metrics import dp, sp
+from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
-from kivy.utils import get_color_from_hex
+from kivy.uix.widget import Widget
+from kivy.utils import get_color_from_hex as hexc
+
+BG, CARD, FIELD = "#130B2B", "#231748", "#1D123D"
+LILAC, PURPLE = "#C4A5FF", "#8B5CF6"
+TEXT, MUTED = "#F5F0FF", "#A99BCB"
+MODELS = ("openrouter/free",)  # default model
+GREETING = "Hi! How can I help you today?"
+URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
-APP_BG = "#10101A"
-PANEL = "#191929"
-PANEL_2 = "#22223A"
-PURPLE = "#8B5CF6"
-BLUE = "#38BDF8"
-TEXT = "#F4F2FF"
-MUTED = "#A6A3BD"
-USER_BUBBLE = "#34305A"
-AI_BUBBLE = "#20243A"
+def paint(widget, color, radius=18, border=None, alpha=1):
+    """Rounded background that follows the widget."""
+    with widget.canvas.before:
+        Color(*hexc(color)[:3], alpha)
+        rect = RoundedRectangle(radius=[dp(radius)])
+        if border:
+            Color(*hexc(border)[:3], 0.35)
+        line = Line(width=1) if border else None
+
+    def update(*_):
+        rect.pos, rect.size = widget.pos, widget.size
+        if line:
+            line.rounded_rectangle = (*widget.pos, *widget.size, dp(radius))
+
+    widget.bind(pos=update, size=update)
 
 
-class ChatBubble(BoxLayout):
+class GlassButton(ButtonBehavior, Widget):
+    """Round glass button with a hand-drawn icon (no icon font needed)."""
+
+    def __init__(self, icon, fill=None, **kwargs):
+        super().__init__(size_hint=(None, None), size=(dp(46), dp(46)), **kwargs)
+        self.icon, self.fill = icon, fill
+        self.bind(pos=self.draw, size=self.draw, state=self.draw, disabled=self.draw)
+
+    def draw(self, *_):
+        self.canvas.clear()
+        cx, cy, u = self.center_x, self.center_y, dp(1)
+        down = self.state == "down"
+        with self.canvas:
+            if self.fill:
+                Color(*hexc(self.fill)[:3], 0.45 if self.disabled else 1)
+            else:
+                Color(1, 1, 1, 0.2 if down else 0.09)
+            Ellipse(pos=self.pos, size=self.size)
+            Color(1, 1, 1, 0.18)
+            Line(circle=(cx, cy, self.width / 2), width=1)
+            Color(1, 1, 1, 1)
+            if self.icon == "send":
+                Line(points=[cx, cy - 8 * u, cx, cy + 8 * u], width=1.4 * u)
+                Line(points=[cx - 7 * u, cy + u, cx, cy + 8 * u,
+                             cx + 7 * u, cy + u], width=1.4 * u)
+            elif self.icon == "new":
+                Line(points=[cx - 8 * u, cy, cx + 8 * u, cy], width=1.3 * u)
+                Line(points=[cx, cy - 8 * u, cx, cy + 8 * u], width=1.3 * u)
+            else:  # three dots
+                for dy in (-7, 0, 7):
+                    Ellipse(pos=(cx - 2 * u, cy + (dy - 2) * u), size=(4 * u, 4 * u))
+
+
+def glass_button(text, action, **kwargs):
+    button = Button(text=text, size_hint_y=None, height=dp(48), font_size=sp(15),
+                    color=hexc(TEXT), background_normal="", background_down="",
+                    background_color=(0, 0, 0, 0), shorten=True,
+                    halign="center", valign="middle", **kwargs)
+    button.bind(size=button.setter("text_size"))
+    paint(button, CARD, 22, LILAC)
+    button.bind(on_release=lambda *_: action())
+    return button
+
+
+class Bubble(BoxLayout):
     def __init__(self, role, content, **kwargs):
-        super().__init__(orientation="vertical", size_hint_y=None,
-                         padding=(dp(12), dp(9)), spacing=dp(4), **kwargs)
-        self.bind(minimum_height=self.setter("height"))
-        is_user = role == "user"
-        title = "شما" if is_user else "ZWS AI"
-        color = USER_BUBBLE if is_user else AI_BUBBLE
-
-        heading = Label(
-            text=f"[b]{title}[/b]", markup=True,
-            color=get_color_from_hex(PURPLE if is_user else BLUE),
-            font_size="12sp", size_hint_y=None, height=dp(20),
-            halign="right", valign="middle", text_size=(Window.width - dp(70), None)
-        )
-        body = Label(
-            text=content, color=get_color_from_hex(TEXT), font_size="15sp",
-            size_hint_y=None, halign="right", valign="middle",
-            text_size=(Window.width - dp(76), None)
-        )
-        body.bind(texture_size=lambda widget, size: setattr(widget, "height", size[1] + dp(5)))
-        self.add_widget(heading)
+        super().__init__(size_hint_y=None, **kwargs)
+        mine = role == "user"
+        max_w = Window.width * 0.78 - dp(28)
+        measure = CoreLabel(text=content, font_size=sp(15))
+        measure.refresh()
+        width = min(measure.texture.width + dp(2), max_w)
+        body = Label(text=content, font_size=sp(15), color=hexc(TEXT),
+                     size_hint=(None, None), width=width + dp(28),
+                     text_size=(width + dp(28), None), halign="left",
+                     padding=(dp(14), dp(11)))
+        body.bind(texture_size=lambda w, s: (setattr(w, "height", s[1]),
+                                             setattr(self, "height", s[1])))
+        paint(body, PURPLE if mine else CARD, 20)
+        if mine:
+            self.add_widget(Widget())
         self.add_widget(body)
-        self.canvas.before.clear()
-        from kivy.graphics import Color, RoundedRectangle
-        with self.canvas.before:
-            Color(*get_color_from_hex(color))
-            self._rect = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(16)])
-        self.bind(pos=self._update_rect, size=self._update_rect)
-
-    def _update_rect(self, *_):
-        self._rect.pos = self.pos
-        self._rect.size = self.size
+        if not mine:
+            self.add_widget(Widget())
+        self.opacity = 0
+        Animation(opacity=1, duration=0.25).start(self)
 
 
 class ZWSAIApp(App):
-    status_text = StringProperty("آماده")
-    messages = ListProperty([])
-
     def build(self):
         self.title = "ZWS Ai"
-        Window.clearcolor = get_color_from_hex(APP_BG)
-        self.config_path = Path(self.user_data_dir) / "settings.json"
-        self.history_path = Path(self.user_data_dir) / "history.json"
-        self.settings = self.load_settings()
-        self.messages = self.load_history()
+        Window.clearcolor = hexc(BG)
+        Window.softinput_mode = "below_target"
+        folder = Path(self.user_data_dir)
+        self.config_path = folder / "settings.json"
+        self.history_path = folder / "chats.json"
+        self.settings = {"base_url": URL, "model": MODELS[0], "api_key": "", "name": "Guest user"}
+        self.settings.update(self.load(self.config_path, {}))
+        self.chats = self.load(self.history_path, [])
+        self.messages = []
+        self.busy_id = 0
+        self.popup = None
 
-        root = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(10))
-
-        header = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(8))
-        brand = BoxLayout(orientation="vertical", spacing=0)
-        brand.add_widget(Label(text="[b]ZWS Ai[/b]", markup=True, color=get_color_from_hex(TEXT),
-                               font_size="22sp", halign="right", valign="middle"))
-        brand.add_widget(Label(text="دستیار هوشمند شما", color=get_color_from_hex(MUTED),
-                               font_size="11sp", halign="right"))
-        header.add_widget(brand)
-        self.settings_btn = Button(text="⚙", size_hint_x=None, width=dp(48),
-                                   background_normal="", background_color=get_color_from_hex(PANEL_2),
-                                   color=get_color_from_hex(TEXT), font_size="20sp")
-        self.settings_btn.bind(on_release=self.open_settings)
-        header.add_widget(self.settings_btn)
+        root = BoxLayout(orientation="vertical", spacing=dp(10),
+                         padding=(dp(14), dp(38), dp(14), dp(14)))
+        header = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(10))
+        menu = GlassButton("menu", pos_hint={"center_y": .5})
+        menu.bind(on_release=lambda *_: self.open_menu())
+        brand = BoxLayout(orientation="vertical")
+        brand.add_widget(Label(text="[b]ZWS Ai[/b]", markup=True,
+                               font_size=sp(20), color=hexc(TEXT)))
+        self.status = Label(text="Ready", font_size=sp(12), color=hexc(LILAC))
+        brand.add_widget(self.status)
+        new = GlassButton("new", pos_hint={"center_y": .5})
+        new.bind(on_release=self.new_chat)
+        for widget in (menu, brand, new):
+            header.add_widget(widget)
         root.add_widget(header)
 
-        self.status = Label(text=self.status_text, size_hint_y=None, height=dp(22),
-                            color=get_color_from_hex(MUTED), font_size="11sp", halign="right")
-        root.add_widget(self.status)
-
-        self.scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
-        self.chat_box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(9), padding=(0, dp(4)))
-        self.chat_box.bind(minimum_height=self.chat_box.setter("height"))
-        self.scroll.add_widget(self.chat_box)
+        self.scroll = ScrollView(do_scroll_x=False, bar_width=0)
+        self.chat = BoxLayout(orientation="vertical", size_hint_y=None,
+                              spacing=dp(10), padding=(0, dp(8)))
+        self.chat.bind(minimum_height=self.chat.setter("height"))
+        self.scroll.add_widget(self.chat)
         root.add_widget(self.scroll)
 
-        if not self.messages:
-            self.add_message("assistant", "سلام! من ZWS Ai هستم. چه کاری می‌تونم برات انجام بدم؟")
-        else:
-            for item in self.messages:
-                self.chat_box.add_widget(ChatBubble(item["role"], item["content"]))
-
-        composer = BoxLayout(size_hint_y=None, height=dp(58), spacing=dp(8))
-        self.send_btn = Button(text="ارسال", size_hint_x=None, width=dp(76),
-                               background_normal="", background_color=get_color_from_hex(PURPLE),
-                               color=(1, 1, 1, 1), bold=True)
+        composer = BoxLayout(size_hint_y=None, height=dp(62), spacing=dp(6),
+                             padding=(dp(6), dp(8)))
+        paint(composer, FIELD, 31, LILAC)
+        self.input = TextInput(hint_text="Message ZWS Ai", font_size=sp(15),
+                               background_normal="", background_active="",
+                               background_color=(0, 0, 0, 0),
+                               foreground_color=hexc(TEXT),
+                               hint_text_color=hexc(MUTED),
+                               cursor_color=hexc(LILAC),
+                               padding=(dp(14), dp(12)))
+        self.send_btn = GlassButton("send", PURPLE, pos_hint={"center_y": .5})
         self.send_btn.bind(on_release=self.send_message)
-        self.input = TextInput(
-            hint_text="پیامت رو بنویس…", multiline=True, font_size="15sp",
-            foreground_color=get_color_from_hex(TEXT), hint_text_color=get_color_from_hex(MUTED),
-            background_normal="", background_active="", background_color=get_color_from_hex(PANEL),
-            cursor_color=get_color_from_hex(BLUE), padding=(dp(12), dp(15)),
-            halign="right"
-        )
-        composer.add_widget(self.send_btn)
         composer.add_widget(self.input)
+        composer.add_widget(self.send_btn)
         root.add_widget(composer)
-
-        self.refresh_chat()
+        Clock.schedule_once(lambda dt: self.refresh(), 0)
         return root
 
-    def load_settings(self):
-        defaults = {
-            "base_url": "https://openrouter.ai/api/v1/chat/completions",
-            "model": "google/gemma-3-4b-it:free",
-            "api_key": ""
-        }
+    def load(self, path, default):
         try:
-            if self.config_path.exists():
-                defaults.update(json.loads(self.config_path.read_text(encoding="utf-8")))
-        except Exception:
-            pass
-        return defaults
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, type(default)) else default
+        except (OSError, ValueError):
+            return default
 
-    def save_settings(self):
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        self.config_path.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
+    def save(self, path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
-    def load_history(self):
-        try:
-            if self.history_path.exists():
-                return json.loads(self.history_path.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-        return []
+    def add_bubbles(self, role, content):
+        # very tall labels can render black on phones, so split long replies
+        while content:
+            cut = len(content)
+            if cut > 900:
+                cut = max(content.rfind("\n", 0, 900), content.rfind(" ", 0, 900))
+                cut = cut if cut > 0 else 900
+            self.chat.add_widget(Bubble(role, content[:cut].strip()))
+            content = content[cut:].strip()
 
-    def save_history(self):
-        self.history_path.parent.mkdir(parents=True, exist_ok=True)
-        self.history_path.write_text(json.dumps(self.messages, ensure_ascii=False, indent=2), encoding="utf-8")
+    def refresh(self):
+        self.chat.clear_widgets()
+        self.add_bubbles("assistant", GREETING)
+        for m in self.messages:
+            self.add_bubbles(m["role"], m["content"])
+        self.scroll_down()
+
+    def scroll_down(self):
+        def go(dt):
+            self.scroll.scroll_y = 0 if self.chat.height > self.scroll.height else 1
+        Clock.schedule_once(go, 0.1)
 
     def add_message(self, role, content):
-        item = {"role": role, "content": content}
-        self.messages.append(item)
-        self.chat_box.add_widget(ChatBubble(role, content))
-        self.save_history()
-        Clock.schedule_once(lambda dt: setattr(self.scroll, "scroll_y", 0), 0.1)
+        if not self.messages:
+            self.chats.insert(0, self.messages)
+        self.messages.append({"role": role, "content": content})
+        self.save(self.history_path, self.chats)
+        self.add_bubbles(role, content)
+        self.scroll_down()
 
-    def refresh_chat(self):
-        self.chat_box.clear_widgets()
-        for item in self.messages:
-            self.chat_box.add_widget(ChatBubble(item["role"], item["content"]))
+    def open_chat(self, messages):
+        self.busy_id += 1  # ignore any reply still on the way
+        self.messages = messages
+        self.done()
+        self.refresh()
+        self.close_popup()
 
-    def set_status(self, value):
-        self.status_text = value
-        self.status.text = value
+    def new_chat(self, *_):
+        self.open_chat([])
 
     def send_message(self, *_):
         prompt = self.input.text.strip()
         if not prompt:
             return
-        if not self.settings.get("api_key", "").strip():
-            self.open_settings()
-            self.set_status("برای اتصال، کلید API را در تنظیمات وارد کن.")
+        if not self.settings["api_key"]:
+            self.status.text = "Add your API key first"
+            self.show_settings()
             return
         self.input.text = ""
         self.add_message("user", prompt)
         self.send_btn.disabled = True
-        self.set_status("در حال دریافت پاسخ…")
-        threading.Thread(target=self.request_ai, daemon=True).start()
+        self.status.text = "Thinking..."
+        self.busy_id += 1
+        threading.Thread(target=self.request_ai,
+                         args=(self.busy_id, self.messages[-24:]),
+                         daemon=True).start()
 
-    def request_ai(self):
+    def request_ai(self, request_id, history):
+        ok = False
         try:
-            body = {
-                "model": self.settings["model"],
-                "messages": self.messages[-24:],
-                "temperature": 0.7
-            }
-            data = json.dumps(body).encode("utf-8")
-            req = Request(
-                self.settings["base_url"].strip(),
-                data=data,
-                headers={
-                    "Authorization": "Bearer " + self.settings["api_key"].strip(),
-                    "Content-Type": "application/json",
-                    "HTTP-Referer": "https://zws-ai.local",
-                    "X-Title": "ZWS Ai"
-                },
-                method="POST"
-            )
-            with urlopen(req, timeout=60) as response:
-                result = json.loads(response.read().decode("utf-8"))
-            answer = result["choices"][0]["message"]["content"]
-            if isinstance(answer, list):
-                answer = "\n".join(x.get("text", "") for x in answer if isinstance(x, dict))
-            Clock.schedule_once(lambda dt: self.finish_response(str(answer)))
-        except HTTPError as e:
+            system = {"role": "system", "content": "Always reply in English, in plain text."}
+            body = {"model": self.settings["model"], "messages": [system] + history}
+            req = Request(self.settings["base_url"], json.dumps(body).encode("utf-8"), {
+                "Authorization": "Bearer " + self.settings["api_key"],
+                "Content-Type": "application/json", "X-Title": "ZWS Ai"})
             try:
-                detail = e.read().decode("utf-8")[:500]
-            except Exception:
-                detail = str(e)
-            Clock.schedule_once(lambda dt: self.finish_response("خطای سرویس: " + detail))
-        except (URLError, TimeoutError) as e:
-            Clock.schedule_once(lambda dt: self.finish_response("اتصال برقرار نشد. اینترنت و آدرس API را بررسی کن.\n" + str(e)))
+                import certifi  # fixes SSL errors on Android
+                context = ssl.create_default_context(cafile=certifi.where())
+            except ImportError:
+                context = ssl.create_default_context()
+            with urlopen(req, timeout=60, context=context) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            answer = (result["choices"][0]["message"]["content"] or "").strip()
+            ok = bool(answer)
+            answer = answer or "The model sent an empty reply. Try again."
+        except HTTPError as e:
+            hints = {401: "Check your API key.", 429: "Free limit reached. Try later."}
+            answer = f"Service error {e.code}. " + hints.get(e.code, "Try again.")
         except Exception as e:
-            Clock.schedule_once(lambda dt: self.finish_response("پاسخ قابل پردازش نبود: " + str(e)))
+            answer = f"Could not get a reply: {e}"
+        Clock.schedule_once(lambda dt: self.finish(request_id, answer, ok))
 
-    def finish_response(self, answer):
-        self.add_message("assistant", answer)
+    def finish(self, request_id, answer, ok):
+        if request_id != self.busy_id:
+            return
+        self.done()
+        if ok:
+            self.add_message("assistant", answer)
+        else:  # show errors, but don't save them into the chat history
+            self.add_bubbles("assistant", answer)
+            self.scroll_down()
+
+    def done(self):
         self.send_btn.disabled = False
-        self.set_status("آماده")
+        self.status.text = "Ready"
 
-    def open_settings(self, *_):
-        panel = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(9))
-        panel.add_widget(Label(text="[b]تنظیمات اتصال مدل[/b]", markup=True,
-                               color=get_color_from_hex(TEXT), size_hint_y=None, height=dp(32)))
-        url_input = TextInput(text=self.settings["base_url"], hint_text="API URL",
-                              multiline=False, size_hint_y=None, height=dp(44))
-        model_input = TextInput(text=self.settings["model"], hint_text="Model ID",
-                                multiline=False, size_hint_y=None, height=dp(44))
-        key_input = TextInput(text=self.settings["api_key"], hint_text="API Key",
-                              password=True, multiline=False, size_hint_y=None, height=dp(44))
-        panel.add_widget(Label(text="آدرس API", color=get_color_from_hex(MUTED), size_hint_y=None, height=dp(18)))
-        panel.add_widget(url_input)
-        panel.add_widget(Label(text="شناسه مدل", color=get_color_from_hex(MUTED), size_hint_y=None, height=dp(18)))
-        panel.add_widget(model_input)
-        panel.add_widget(Label(text="کلید API", color=get_color_from_hex(MUTED), size_hint_y=None, height=dp(18)))
-        panel.add_widget(key_input)
-        panel.add_widget(Label(
-            text="کلید را با کسی به اشتراک نگذار. مدل رایگان ممکن است محدودیت مصرف داشته باشد.",
-            color=get_color_from_hex(MUTED), font_size="11sp", size_hint_y=None, height=dp(34),
-            halign="right"
-        ))
-        buttons = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(8))
-        popup = Popup(title="ZWS Ai", content=panel, size_hint=(0.92, 0.78),
-                      background_color=get_color_from_hex(PANEL), separator_color=get_color_from_hex(PURPLE))
-        save = Button(text="ذخیره", background_normal="", background_color=get_color_from_hex(PURPLE))
-        cancel = Button(text="بستن", background_normal="", background_color=get_color_from_hex(PANEL_2))
-        def do_save(*_):
-            self.settings = {
-                "base_url": url_input.text.strip(),
-                "model": model_input.text.strip(),
-                "api_key": key_input.text.strip()
-            }
-            self.save_settings()
-            popup.dismiss()
-            self.set_status("تنظیمات ذخیره شد.")
-        save.bind(on_release=do_save)
-        cancel.bind(on_release=lambda *_: popup.dismiss())
-        buttons.add_widget(save)
-        buttons.add_widget(cancel)
-        panel.add_widget(buttons)
-        popup.open()
+    def close_popup(self):
+        if self.popup:
+            self.popup.dismiss()
+            self.popup = None
+
+    def page(self, title, widgets):
+        self.close_popup()
+        panel = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
+        for widget in widgets:
+            panel.add_widget(widget)
+        panel.add_widget(Widget())
+        panel.add_widget(glass_button("Close", self.close_popup))
+        self.popup = Popup(title=title, content=panel, size_hint=(.94, .84),
+                           background="", background_color=hexc(BG),
+                           separator_color=hexc(PURPLE))
+        self.popup.open()
+
+    def note(self, value):
+        label = Label(text=value, color=hexc(MUTED), size_hint_y=None,
+                      height=dp(28), halign="center")
+        label.bind(width=lambda w, width: setattr(w, "text_size", (width, None)))
+        return label
+
+    def field(self, value, secret=False):
+        return TextInput(text=value, multiline=False, password=secret,
+                         size_hint_y=None, height=dp(46))
+
+    def open_menu(self):
+        self.page("Menu", [glass_button(name, action) for name, action in (
+            ("My profile", self.show_profile), ("Chat history", self.show_history),
+            ("Settings", self.show_settings), ("About", self.show_about))])
+
+    def show_profile(self):
+        name = self.field(self.settings["name"])
+
+        def save():
+            self.settings["name"] = name.text.strip() or "Guest user"
+            self.save(self.config_path, self.settings)
+            self.close_popup()
+
+        self.page("My profile", [self.note("Your name"), name, glass_button("Save", save)])
+
+    def show_history(self):
+        box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8))
+        box.bind(minimum_height=box.setter("height"))
+        for chat in self.chats:
+            title = chat[0]["content"].replace("\n", " ")[:32]
+            box.add_widget(glass_button(title, lambda c=chat: self.open_chat(c)))
+        if not self.chats:
+            box.add_widget(self.note("No chats yet."))
+        scroll = ScrollView(size_hint_y=8)
+        scroll.add_widget(box)
+
+        def clear():
+            self.chats = []
+            self.save(self.history_path, self.chats)
+            self.open_chat([])
+
+        self.page("Chat history", [scroll, glass_button("Clear history", clear)])
+
+    def show_settings(self):
+        url = self.field(self.settings["base_url"])
+        model = self.field(self.settings["model"])
+        key = self.field(self.settings["api_key"], secret=True)
+
+        def save():
+            self.settings.update(base_url=url.text.strip() or URL,
+                                 model=model.text.strip() or MODELS[0],
+                                 api_key=key.text.strip())
+            self.save(self.config_path, self.settings)
+            self.status.text = "Saved"
+            self.close_popup()
+
+        self.page("Settings", [self.note("API URL"), url, self.note("Model ID"), model,
+                               self.note("API key"), key, glass_button("Save", save)])
+
+    def show_about(self):
+        self.page("About", [self.note("ZWS Ai, your personal AI assistant.")])
 
 
 if __name__ == "__main__":
