@@ -117,6 +117,10 @@ jobs:
         run: |
           pip install -r requirements.txt
 
+      - name: Refresh Python-for-Android
+        run: |
+          rm -rf .buildozer/android/platform/python-for-android
+
       - name: Build Android APK
         run: |
           buildozer -v android debug
