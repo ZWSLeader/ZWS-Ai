@@ -9,6 +9,7 @@ import threading
 from kivy.animation import Animation
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.clipboard import Clipboard
 from kivy.core.text import Label as CoreLabel
 from kivy.core.window import Window
 from kivy.graphics import Color, Ellipse, Line, Rectangle, RoundedRectangle
@@ -17,6 +18,7 @@ from kivy.properties import NumericProperty
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
+from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
 from kivy.uix.modalview import ModalView
 from kivy.uix.popup import Popup
@@ -26,6 +28,15 @@ from kivy.uix.widget import Widget
 from kivy.utils import get_color_from_hex as hexc
 
 URL = "https://openrouter.ai/api/v1/chat/completions"
+PROVIDERS = {  # name: (address, default model)
+    "OpenRouter": (URL, "openrouter/free"),
+    "Hugging Face": ("https://router.huggingface.co/v1/chat/completions",
+                     "deepseek-ai/DeepSeek-V3.2"),
+    "DeepSeek": ("https://api.deepseek.com/chat/completions", ""),
+    "SandBase": ("https://api.sandbase.ai/v1/chat/completions", ""),
+    "AvalAI": ("https://api.avalai.ir/v1/chat/completions", ""),
+}
+KEY_PREFIXES = {"sk-or-": "OpenRouter", "hf_": "Hugging Face"}
 BG, CARD, FIELD = "#130B2B", "#231748", "#1D123D"
 LILAC, PURPLE = "#C4A5FF", "#8B5CF6"
 TEXT, MUTED = "#F5F0FF", "#A99BCB"
@@ -153,6 +164,75 @@ class Splash(ModalView):
         animation.start(art)
 
 
+class Input(TextInput):
+    """TextInput with a long-press menu that matches the app."""
+
+    def __init__(self, **kwargs):
+        super().__init__(use_bubble=False, use_handles=False, **kwargs)
+        self.timer = None
+
+    def stop_timer(self):
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+
+    def on_touch_down(self, touch):
+        if self.collide_point(*touch.pos):
+            self.stop_timer()
+            self.start = touch.pos
+            self.timer = Clock.schedule_once(lambda dt: self.show_menu(), 0.5)
+        return super().on_touch_down(touch)
+
+    def on_touch_move(self, touch):
+        if self.timer and (abs(touch.x - self.start[0]) > dp(12)
+                           or abs(touch.y - self.start[1]) > dp(12)):
+            self.stop_timer()
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        self.stop_timer()
+        return super().on_touch_up(touch)
+
+    def show_menu(self):
+        bar = BoxLayout(padding=dp(5), spacing=dp(5))
+        paint(bar, CARD, 27, LILAC)
+        top = (self.to_window(self.x, self.top)[1] + dp(62)) / Window.height
+        menu = ModalView(size_hint=(None, None), size=(dp(270), dp(54)),
+                         pos_hint={"center_x": .5, "top": min(top, .95)},
+                         background="", background_color=(0, 0, 0, 0),
+                         overlay_color=(0, 0, 0, 0))
+
+        def run(action):
+            action()
+            menu.dismiss()
+            Clock.schedule_once(lambda dt: setattr(self, "focus", True), 0.2)
+
+        def paste():
+            value = Clipboard.paste() or ""
+            if not self.multiline:
+                value = value.strip()
+            if self.selection_text:
+                self.delete_selection()
+            self.insert_text(value)
+
+        def copy():
+            Clipboard.copy(self.selection_text or self.text)
+
+        def clear():
+            self.text = ""
+
+        items = [("Paste", paste), ("Copy", copy), ("Clear", clear)]
+        if self.password:
+            items.pop(1)
+        for name, action in items:
+            button = glass_button(name, lambda a=action: run(a),
+                                  PURPLE if name == "Paste" else FIELD)
+            button.height = dp(44)
+            bar.add_widget(button)
+        menu.add_widget(bar)
+        menu.open()
+
+
 class Pages:
     """Menu screens, mixed into the app."""
 
@@ -182,7 +262,7 @@ class Pages:
         return label
 
     def field(self, value, secret=False):
-        box = TextInput(text=value, multiline=False, password=secret,
+        box = Input(text=value, multiline=False, password=secret,
                         password_mask="\u2022", font_size=sp(14),
                         size_hint_y=None, height=dp(52), padding=(dp(16), dp(17)),
                         background_normal="", background_active="",
@@ -227,22 +307,92 @@ class Pages:
 
         self.page("Chat history", [scroll, glass_button("Clear history", clear)])
 
-    def show_settings(self):
-        url = self.field(self.settings["base_url"])
-        model = self.field(self.settings["model"])
-        key = self.field(self.settings["api_key"], secret=True)
+    def model_name(self):
+        return (self.settings["model"].split("/")[-1] or "Choose model") + "  \u25be"
+
+    def use_model(self, model):
+        self.settings["model"] = model
+        name = provider_of(self.settings["base_url"])
+        self.settings.setdefault("models", {})[name] = model
+        save_json(self.config_path, self.settings)
+        self.model_btn.text = self.model_name()
+        self.close_popup()
+
+    def show_models(self):
+        search = self.field("")
+        info = self.note("Loading models...")
+        box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(8))
+        box.bind(minimum_height=box.setter("height"))
+        scroll = ScrollView(size_hint_y=8)
+        scroll.add_widget(box)
+        found = []
+
+        def fill(*_):
+            box.clear_widgets()
+            word = search.text.strip().lower()
+            for model in [m for m in found if word in m.lower()][:50]:
+                color = PURPLE if model == self.settings["model"] else CARD
+                box.add_widget(glass_button(
+                    model, lambda m=model: self.use_model(m), color))
+
+        def typed():
+            if search.text.strip():
+                self.use_model(search.text.strip())
+
+        def loaded(models, message):
+            found.extend(models)
+            info.text = message
+            fill()
+
+        def work(settings):
+            try:
+                models = list_models(settings)
+                message = "Search or tap a model"
+            except Exception:
+                models, message = [], "No list. Type the model ID above."
+            Clock.schedule_once(lambda dt: loaded(models, message))
+
+        search.bind(text=fill)
+        self.page("Models", [search, info, scroll,
+                             glass_button("Use typed ID", typed)])
+        threading.Thread(target=work, args=(dict(self.settings),),
+                         daemon=True).start()
+
+    def show_settings(self, provider=None):
+        current = provider_of(self.settings["base_url"])
+        provider = provider or current
+        saved = self.settings.get("keys", {}).get(
+            provider, self.settings["api_key"] if provider == current else "")
+        key = self.field(saved, secret=True)
+        grid = GridLayout(cols=2, spacing=dp(8), size_hint_y=None, height=dp(160))
+        for name in list(PROVIDERS) + ["Custom"]:
+            grid.add_widget(glass_button(
+                name, lambda n=name: self.show_settings(n),
+                PURPLE if name == provider else CARD))
+        widgets = [self.note("Provider"), grid]
+        url = self.field(self.settings["base_url"] if current == "Custom" else "")
+        if provider == "Custom":
+            widgets += [self.note("API URL"), url]
 
         def save():
-            self.settings.update(base_url=url.text.strip() or URL,
-                                 model=model.text.strip() or MODELS[0],
-                                 api_key=key.text.strip())
-            save_json(self.config_path, self.settings)
-            self.status.text = "Saved"
-            self.close_popup()
+            value = key.text.strip()
+            name = next((n for p, n in KEY_PREFIXES.items()
+                         if value.startswith(p)), provider)
+            address, default = PROVIDERS.get(name, (url.text.strip(), ""))
+            if not address:
+                return
+            model = self.settings.get("models", {}).get(name) or (
+                self.settings["model"] if name == current else default)
+            self.settings.setdefault("keys", {})[name] = value
+            self.settings.update(base_url=address, api_key=value)
+            self.use_model(model)
+            self.status.text = "Saved: " + name
+            if not model:
+                self.show_models()
 
-        self.page("Settings", [self.note("API URL"), url, self.note("Model ID"), model,
-                               self.note("API key"), key, Widget(size_hint_y=None, height=dp(10)),
-                               glass_button("Save", save, PURPLE)])
+        widgets += [self.note("API key (hold to paste)"), key,
+                    glass_button("Save", save, PURPLE)]
+        self.page("Settings", widgets)
 
     def show_about(self):
         self.page("About", [self.note("ZWS Ai, your personal AI assistant.")])
@@ -261,6 +411,27 @@ def save_json(path, data):
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+def provider_of(url):
+    return next((n for n, p in PROVIDERS.items() if p[0] == url), "Custom")
+
+
+def list_models(settings):
+    """Model IDs offered by the current provider, free ones first."""
+    url = settings["base_url"].replace("/chat/completions", "/models")
+    headers = {"User-Agent": "ZWS-Ai"}
+    if settings["api_key"]:
+        headers["Authorization"] = "Bearer " + settings["api_key"]
+    try:
+        import certifi
+        context = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        context = ssl.create_default_context()
+    with urlopen(Request(url, headers=headers), timeout=30, context=context) as r:
+        data = json.loads(r.read().decode("utf-8"))["data"]
+    return sorted((m["id"] for m in data),
+                  key=lambda i: (not i.endswith("free"), i))
+
+
 def ask(settings, history):
     """Return (answer, ok)."""
     ok = False
@@ -269,7 +440,8 @@ def ask(settings, history):
         body = {"model": settings["model"], "messages": [system] + history}
         req = Request(settings["base_url"], json.dumps(body).encode("utf-8"), {
             "Authorization": "Bearer " + settings["api_key"],
-            "Content-Type": "application/json", "X-Title": "ZWS Ai"})
+            "Content-Type": "application/json", "X-Title": "ZWS Ai",
+            "User-Agent": "ZWS-Ai"})
         try:
             import certifi  # fixes SSL errors on Android
             context = ssl.create_default_context(cafile=certifi.where())
@@ -292,7 +464,8 @@ class ZWSAIApp(Pages, App):
     def build(self):
         self.title = "ZWS Ai"
         Window.clearcolor = hexc(BG)
-        Window.softinput_mode = ""
+        Window.softinput_mode = "below_target"
+        Window.keyboard_padding = dp(16)
         folder = Path(self.user_data_dir)
         self.config_path = folder / "settings.json"
         self.history_path = folder / "chats.json"
@@ -322,39 +495,41 @@ class ZWSAIApp(Pages, App):
         self.scroll = ScrollView(do_scroll_x=False, bar_width=0)
         self.chat = BoxLayout(orientation="vertical", size_hint_y=None,
                               spacing=dp(10), padding=(0, dp(8)))
-        self.chat.bind(minimum_height=self.chat.setter("height"))
+        def fit_chat(*_):
+            self.chat.height = max(self.chat.minimum_height, self.scroll.height)
+
+        self.chat.bind(minimum_height=fit_chat)
+        self.scroll.bind(height=fit_chat)
         self.scroll.add_widget(self.chat)
         root.add_widget(self.scroll)
 
-        composer = BoxLayout(size_hint_y=None, height=dp(62), spacing=dp(6),
-                             padding=(dp(6), dp(8)))
-        paint(composer, FIELD, 31, LILAC)
-        self.input = TextInput(hint_text="Message ZWS Ai", font_size=sp(15),
-                               background_normal="", background_active="",
-                               background_color=(0, 0, 0, 0),
-                               foreground_color=hexc(TEXT),
-                               hint_text_color=hexc(MUTED),
-                               cursor_color=hexc(LILAC),
-                               padding=(dp(14), dp(12)))
+        composer = BoxLayout(orientation="vertical", size_hint_y=None,
+                             height=dp(112), padding=dp(8), spacing=dp(4))
+        paint(composer, FIELD, 28, LILAC)
+        self.input = Input(hint_text="Message ZWS Ai", font_size=sp(15),
+                           background_normal="", background_active="",
+                           background_color=(0, 0, 0, 0),
+                           foreground_color=hexc(TEXT),
+                           hint_text_color=hexc(MUTED),
+                           cursor_color=hexc(LILAC),
+                           padding=(dp(12), dp(12)))
+        row = BoxLayout(size_hint_y=None, height=dp(46))
+        self.model_btn = glass_button(self.model_name(), self.show_models,
+                                      size_hint_x=None, width=dp(200))
+        self.model_btn.height = dp(42)
         self.send_btn = GlassButton("send", PURPLE, pos_hint={"center_y": .5})
         self.send_btn.bind(on_release=self.send_message)
+        row.add_widget(self.model_btn)
+        row.add_widget(Widget())
+        row.add_widget(self.send_btn)
         composer.add_widget(self.input)
-        composer.add_widget(self.send_btn)
+        composer.add_widget(row)
         root.add_widget(composer)
         Clock.schedule_once(lambda dt: self.refresh(), 0)
-        self.box = root
-        Clock.schedule_interval(self.fit_keyboard, 0.1)
         return root
 
     def on_start(self):
         Splash().open()
-
-    def fit_keyboard(self, dt):
-        height = Window.keyboard_height if self.input.focus else 0
-        bottom = height + dp(10) if height else dp(14)
-        if self.box.padding[3] != bottom:
-            self.box.padding = [dp(14), dp(38), dp(14), bottom]
-            self.scroll_down()
 
     def add_bubbles(self, role, content):
         # very tall labels can render black on phones, so split long replies
